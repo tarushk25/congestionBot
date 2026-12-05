@@ -1,0 +1,569 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>A52 WebGPU / WebGL Traffic Congestion & Heatmap</title>
+  <!-- ONNX Runtime Web (WebGPU + WASM SIMD) for YOLO11n / Modified 8-channel YOLO -->
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.webgpu.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+    body { background: #000; color: #f8fafc; overflow: hidden; width: 100vw; height: 100vh; user-select: none; }
+    #stage { position: relative; width: 100vw; height: 100vh; }
+    video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    #hud {
+      position: absolute; top: 10px; left: 10px; z-index: 10; max-width: 62vw;
+      background: rgba(15, 23, 42, 0.84); padding: 10px 13px; border-radius: 10px;
+      border: 1px solid rgba(148, 163, 184, 0.28); backdrop-filter: blur(6px); pointer-events: none;
+    }
+    #badge {
+      display: inline-block; padding: 4px 10px; border-radius: 6px;
+      font-weight: 700; font-size: 13px; background: #2563eb; color: #fff;
+    }
+    #stats { margin-top: 6px; font-family: monospace; font-size: 11.5px; line-height: 1.45; color: #e2e8f0; }
+    #controls {
+      position: absolute; bottom: 10px; left: 10px; right: 10px; z-index: 10;
+      display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end;
+      background: rgba(15, 23, 42, 0.84); padding: 7px 9px; border-radius: 10px;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+    }
+    button, select, label.btn {
+      background: #1e293b; color: #f8fafc; border: 1px solid #475569;
+      padding: 6px 10px; border-radius: 7px; font-size: 11.5px; font-weight: 600;
+      cursor: pointer; display: inline-flex; align-items: center;
+    }
+    button.primary, label.btn.primary { background: #2563eb; border-color: #3b82f6; }
+    button.active { background: #d97706; border-color: #f59e0b; }
+    input[type="file"] { display: none; }
+    #oledCurtain {
+      display: none; position: fixed; inset: 0; background: #000; z-index: 99;
+      align-items: center; justify-content: center; text-align: center;
+      color: #475569; font-family: monospace; font-size: 13px; padding: 20px;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <video id="video" playsinline autoplay muted></video>
+    <canvas id="overlay"></canvas>
+
+    <div id="hud">
+      <div id="badge">INITIALIZING GPU DETECTOR...</div>
+      <div id="stats">Waiting for camera &amp; GPU delegate...</div>
+    </div>
+
+    <div id="controls">
+      <select id="posSelect" title="Fixed Camera Position">
+        <option value="Pos_1">Pos 1</option>
+        <option value="Pos_2">Pos 2</option>
+        <option value="Pos_3">Pos 3</option>
+        <option value="Pos_4">Pos 4</option>
+      </select>
+      <select id="modelPreset" title="Built-in WebGL2 Model">
+        <option value="lite0">EfficientDet-Lite0 (Fast ~30 FPS)</option>
+        <option value="lite2">EfficientDet-Lite2 (Longer Range)</option>
+      </select>
+      <label class="btn primary" title="Load YOLO11n .onnx (Standard 84-ch or Modified 8-ch)">
+        Load .onnx (WebGPU)
+        <input type="file" id="onnxInput" accept=".onnx" />
+      </label>
+      <button id="btnRoi" title="Tap 4+ points on the road to ignore parked cars">Draw Road ROI</button>
+      <button id="btnView">View: Both</button>
+      <button id="btnReset">Reset Heat</button>
+      <button id="btnPng" class="primary">Save PNG</button>
+      <button id="btnCsv" class="primary">Save CSV</button>
+      <button id="btnDim">OLED Dim</button>
+    </div>
+  </div>
+
+  <div id="oledCurtain">
+    OLED THERMAL SAVER ACTIVE — GPU Inference &amp; Heatmap Recording Running<br/>Tap anywhere to wake screen
+  </div>
+
+  <script type="module">
+    import { FilesetResolver, ObjectDetector } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18";
+
+    // Standard Traffic Engineering Passenger Car Units (PCU)
+    const PCU_BY_LABEL = { car: 1.0, motorcycle: 0.5, bus: 2.0, truck: 2.0, van: 1.3 };
+    const MODIFIED_8CH_LABELS = ["car", "motorcycle", "bus", "truck"];
+    const COCO_VEHICLE_MAP = { 2: "car", 3: "motorcycle", 5: "bus", 7: "truck" };
+    // VisDrone 10-class overhead dataset mapping (if user loads a VisDrone-pretrained YOLO .onnx)
+    const VISDRONE_VEHICLE_MAP = { 3: "car", 4: "van", 5: "truck", 8: "bus", 9: "motorcycle" };
+
+    const GRID_W = 96, GRID_H = 54;
+    const heatGrid = new Float32Array(GRID_W * GRID_H);
+    const heatCanvas = document.createElement("canvas");
+    heatCanvas.width = GRID_W; heatCanvas.height = GRID_H;
+    const heatCtx = heatCanvas.getContext("2d");
+
+    const prepCanvas = document.createElement("canvas");
+    const prepCtx = prepCanvas.getContext("2d", { willReadFrequently: true });
+
+    const video = document.getElementById("video");
+    const overlay = document.getElementById("overlay");
+    const ctx = overlay.getContext("2d");
+    const badge = document.getElementById("badge");
+    const statsEl = document.getElementById("stats");
+    const posSelect = document.getElementById("posSelect");
+
+    let mpDetector = null;
+    let ortSession = null;
+    let ortInputSize = 320;
+    let engineLabel = "WebGL2 GPU (EfficientDet-Lite0)";
+
+    let viewMode = 0; // 0=Both, 1=Heatmap, 2=Boxes
+    let roiPoints = []; // Normalized [{x,y}] polygon; empty = full frame
+    let drawingRoi = false;
+
+    let tracks = new Map();
+    let nextTrackId = 1;
+    let emaScore = 0;
+    let lastTs = performance.now();
+    let lastCsvLog = 0;
+    const csvRows = [[
+      "timestamp","position","engine","vehicles","cars","motorcycles","buses","trucks",
+      "pcu","stalled","congestion_score","congestion_level","fps"
+    ]];
+
+    // --- 1. Point-in-Polygon Road ROI Filter ---
+    function insideRoadRoi(nx, ny) {
+      if (roiPoints.length < 3) return true;
+      let inside = false;
+      for (let i = 0, j = roiPoints.length - 1; i < roiPoints.length; j = i++) {
+        const xi = roiPoints[i].x, yi = roiPoints[i].y;
+        const xj = roiPoints[j].x, yj = roiPoints[j].y;
+        const intersect = ((yi > ny) !== (yj > ny)) &&
+                          (nx < (xj - xi) * (ny - yi) / ((yj - yi) || 1e-6) + xi);
+        if (intersect) inside = !inside;
+      }
+      return inside;
+    }
+
+    overlay.addEventListener("pointerdown", (ev) => {
+      if (!drawingRoi) return;
+      const rect = overlay.getBoundingClientRect();
+      roiPoints.push({
+        x: (ev.clientX - rect.left) / rect.width,
+        y: (ev.clientY - rect.top) / rect.height
+      });
+    });
+
+    document.getElementById("btnRoi").onclick = (ev) => {
+      const btn = ev.currentTarget;
+      if (!drawingRoi) {
+        roiPoints = [];
+        drawingRoi = true;
+        btn.classList.add("active");
+        btn.textContent = "Tap Corners -> Done";
+      } else {
+        drawingRoi = false;
+        btn.classList.remove("active");
+        btn.textContent = roiPoints.length >= 3 ? "Clear Road ROI" : "Draw Road ROI";
+        if (roiPoints.length < 3) roiPoints = [];
+      }
+    };
+
+    // --- 2. Built-in MediaPipe WebGL2 GPU Engine (Zero Python Setup) ---
+    async function loadMediaPipeEngine(preset = "lite0") {
+      badge.style.background = "#2563eb";
+      badge.textContent = `LOADING ${preset.toUpperCase()} ON GPU...`;
+      ortSession = null;
+      if (mpDetector) { mpDetector.close(); mpDetector = null; }
+
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm"
+      );
+      const url = preset === "lite2"
+        ? "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite2/float16/1/efficientdet_lite2.tflite"
+        : "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite";
+
+      try {
+        mpDetector = await ObjectDetector.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: url, delegate: "GPU" },
+          runningMode: "VIDEO",
+          scoreThreshold: 0.28,
+          maxResults: 45,
+          // Built-in output modification: C++/WebGL graph discards all non-vehicle COCO classes!
+          categoryAllowlist: ["car", "motorcycle", "bus", "truck"]
+        });
+        engineLabel = `WebGL2 GPU (${preset})`;
+      } catch (_) {
+        mpDetector = await ObjectDetector.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: url, delegate: "CPU" },
+          runningMode: "VIDEO",
+          scoreThreshold: 0.28,
+          maxResults: 45,
+          categoryAllowlist: ["car", "motorcycle", "bus", "truck"]
+        });
+        engineLabel = `WASM CPU (${preset})`;
+      }
+    }
+
+    document.getElementById("modelPreset").onchange = (e) => loadMediaPipeEngine(e.target.value);
+
+    // --- 3. ONNX Runtime Web (WebGPU -> WASM) for YOLO11n / Modified 8-ch / VisDrone ---
+    document.getElementById("onnxInput").onchange = async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      badge.style.background = "#2563eb";
+      badge.textContent = `COMPILING ${file.name} ON WebGPU...`;
+
+      const buf = await file.arrayBuffer();
+      const hasWebGpu = !!navigator.gpu && !!(await navigator.gpu.requestAdapter().catch(() => null));
+      const providers = hasWebGpu ? ["webgpu", "wasm"] : ["wasm"];
+
+      try {
+        ortSession = await ort.InferenceSession.create(buf, {
+          executionProviders: providers,
+          graphOptimizationLevel: "all"
+        });
+        const inName = ortSession.inputNames[0];
+        const meta = ortSession.inputMetadata?.[inName];
+        const dimH = meta?.dimensions?.[2];
+        ortInputSize = (typeof dimH === "number" && dimH > 0) ? dimH : 320;
+        engineLabel = `${hasWebGpu ? "WebGPU" : "WASM"} (${file.name}, ${ortInputSize}px)`;
+      } catch (err) {
+        ortSession = await ort.InferenceSession.create(buf, { executionProviders: ["wasm"] });
+        engineLabel = `WASM Fallback (${file.name})`;
+      }
+    };
+
+    function iouBox(a, b) {
+      const x1 = Math.max(a.x, b.x), y1 = Math.max(a.y, b.y);
+      const x2 = Math.min(a.x + a.w, b.x + b.w), y2 = Math.min(a.y + a.h, b.y + b.h);
+      const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+      return inter / (a.w * a.h + b.w * b.h - inter + 1e-6);
+    }
+
+    async function runYoloOnnx(vw, vh) {
+      const S = ortInputSize;
+      prepCanvas.width = S; prepCanvas.height = S;
+      const scale = Math.min(S / vw, S / vh);
+      const sw = Math.round(vw * scale), sh = Math.round(vh * scale);
+      const padX = Math.floor((S - sw) / 2), padY = Math.floor((S - sh) / 2);
+
+      prepCtx.fillStyle = "rgb(114,114,114)";
+      prepCtx.fillRect(0, 0, S, S);
+      prepCtx.drawImage(video, 0, 0, vw, vh, padX, padY, sw, sh);
+
+      const { data } = prepCtx.getImageData(0, 0, S, S);
+      const N = S * S;
+      const chw = new Float32Array(3 * N);
+      const inv255 = 1 / 255;
+      for (let i = 0; i < N; i++) {
+        const p = i * 4;
+        chw[i]         = data[p]     * inv255;
+        chw[N + i]     = data[p + 1] * inv255;
+        chw[2 * N + i] = data[p + 2] * inv255;
+      }
+
+      const tensor = new ort.Tensor("float32", chw, [1, 3, S, S]);
+      const feeds = { [ortSession.inputNames[0]]: tensor };
+      const res = await ortSession.run(feeds);
+      const out = res[ortSession.outputNames[0]];
+      const dims = out.dims; // [1, C, Anchors] or [1, Anchors, C]
+      const raw = out.data;
+
+      const chFirst = dims[1] < dims[2];
+      const C = chFirst ? dims[1] : dims[2];
+      const A = chFirst ? dims[2] : dims[1];
+
+      // Auto-detect head type:
+      // C === 8  -> Our modified vehicle-only head [cx,cy,w,h, car,moto,bus,truck]
+      // C === 14 -> VisDrone 10-class overhead head (4 + 10)
+      // C >= 84  -> Standard COCO 80-class head (4 + 80)
+      let classIndices, labelLookup;
+      if (C === 8) {
+        classIndices = [0, 1, 2, 3];
+        labelLookup = (c) => MODIFIED_8CH_LABELS[c];
+      } else if (C === 14) {
+        classIndices = [3, 4, 5, 8, 9];
+        labelLookup = (c) => VISDRONE_VEHICLE_MAP[c];
+      } else {
+        classIndices = [2, 3, 5, 7];
+        labelLookup = (c) => COCO_VEHICLE_MAP[c];
+      }
+
+      const candidates = [];
+      for (let i = 0; i < A; i++) {
+        let bestCls = -1, bestScore = 0.28;
+        for (const cid of classIndices) {
+          const f = 4 + cid;
+          if (f >= C) continue;
+          const sc = chFirst ? raw[f * A + i] : raw[i * C + f];
+          if (sc > bestScore) { bestScore = sc; bestCls = cid; }
+        }
+        if (bestCls < 0) continue;
+
+        let cx = chFirst ? raw[0 * A + i] : raw[i * C + 0];
+        let cy = chFirst ? raw[1 * A + i] : raw[i * C + 1];
+        let bw = chFirst ? raw[2 * A + i] : raw[i * C + 2];
+        let bh = chFirst ? raw[3 * A + i] : raw[i * C + 3];
+        if (bw <= 1.5 && bh <= 1.5) { cx *= S; cy *= S; bw *= S; bh *= S; }
+
+        const x = Math.max(0, (cx - bw * 0.5 - padX) / scale);
+        const y = Math.max(0, (cy - bh * 0.5 - padY) / scale);
+        const w = Math.min(vw - x, bw / scale);
+        const h = Math.min(vh - y, bh / scale);
+        if (w < 6 || h < 6) continue;
+        candidates.push({ x, y, w, h, label: labelLookup(bestCls), score: bestScore });
+      }
+
+      candidates.sort((a, b) => b.score - a.score);
+      const kept = [];
+      for (const c of candidates) {
+        if (!kept.some(k => iouBox(c, k) > 0.45)) kept.push(c);
+      }
+      return kept;
+    }
+
+    // --- 4. Thermal Ramp & Gaussian Heatmap Renderer ---
+    function thermalColor(t) {
+      if (t <= 0.02) return [0, 0, 0, 0];
+      const a = Math.min(215, Math.floor(45 + t * 185));
+      if (t < 0.33) { const k = t / 0.33; return [0, Math.floor(255 * k), 255, a]; }
+      if (t < 0.66) { const k = (t - 0.33) / 0.33; return [Math.floor(255 * k), 255, Math.floor(255 * (1 - k)), a]; }
+      const k = (t - 0.66) / 0.34; return [255, Math.floor(255 * (1 - k)), 0, a];
+    }
+
+    function splatTirePoint(gx, gy, weight) {
+      for (let dy = -2; dy <= 2; dy++) {
+        const y = gy + dy;
+        if (y < 0 || y >= GRID_H) continue;
+        for (let dx = -2; dx <= 2; dx++) {
+          const x = gx + dx;
+          if (x < 0 || x >= GRID_W) continue;
+          heatGrid[y * GRID_W + x] += weight * Math.exp(-(dx * dx + dy * dy) / 2.2);
+        }
+      }
+    }
+
+    function drawHeatmapLayer(targetCtx, w, h) {
+      let peak = 0;
+      for (let i = 0; i < heatGrid.length; i++) if (heatGrid[i] > peak) peak = heatGrid[i];
+      if (peak <= 1e-5) return;
+
+      const img = heatCtx.createImageData(GRID_W, GRID_H);
+      for (let i = 0; i < heatGrid.length; i++) {
+        const t = Math.min(1, heatGrid[i] / (peak * 0.85));
+        const [r, g, b, a] = thermalColor(t);
+        const p = i * 4;
+        img.data[p] = r; img.data[p + 1] = g; img.data[p + 2] = b; img.data[p + 3] = a;
+      }
+      heatCtx.putImageData(img, 0, 0);
+      targetCtx.save();
+      targetCtx.imageSmoothingEnabled = true;
+      targetCtx.imageSmoothingQuality = "high";
+      targetCtx.drawImage(heatCanvas, 0, 0, w, h);
+      targetCtx.restore();
+    }
+
+    // --- 5. Main Real-Time Pipeline ---
+    async function start() {
+      if ("wakeLock" in navigator) {
+        try { await navigator.wakeLock.request("screen"); } catch (_) {}
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } }
+      });
+      video.srcObject = stream;
+      await new Promise(r => video.onloadedmetadata = r);
+      overlay.width = video.videoWidth;
+      overlay.height = video.videoHeight;
+
+      await loadMediaPipeEngine("lite0");
+
+      async function tick() {
+        const t0 = performance.now();
+        const dt = Math.min(1.0, Math.max(0.02, (t0 - lastTs) / 1000));
+        lastTs = t0;
+        const vw = overlay.width, vh = overlay.height;
+
+        let rawBoxes = [];
+        if (ortSession) {
+          rawBoxes = await runYoloOnnx(vw, vh);
+        } else if (mpDetector) {
+          const mpRes = mpDetector.detectForVideo(video, t0);
+          for (const d of mpRes.detections) {
+            const cat = d.categories?.[0];
+            if (!cat) continue;
+            const lbl = cat.categoryName.toLowerCase();
+            if (!(lbl in PCU_BY_LABEL)) continue;
+            rawBoxes.push({
+              x: d.boundingBox.originX,
+              y: d.boundingBox.originY,
+              w: d.boundingBox.width,
+              h: d.boundingBox.height,
+              label: lbl,
+              score: cat.score
+            });
+          }
+        }
+
+        // Modify output -> Filter by Road ROI + Tire Contact Projection + Dwell Tracking + PCU
+        const matched = new Set();
+        let totalPcu = 0, stalledCount = 0;
+        const counts = { car: 0, motorcycle: 0, bus: 0, truck: 0 };
+        const activeVehicles = [];
+
+        for (const b of rawBoxes) {
+          // Project bounding box to bottom-center tire-to-road contact point (cx, tireY)
+          const cx = (b.x + b.w * 0.5) / vw;
+          const cy = (b.y + b.h * 0.5) / vh;
+          const tireY = Math.min(0.999, (b.y + b.h) / vh);
+
+          if (!insideRoadRoi(cx, tireY)) continue;
+
+          const pcu = PCU_BY_LABEL[b.label] ?? 1.0;
+          totalPcu += pcu;
+          if (b.label in counts) counts[b.label]++; else counts.car++;
+
+          let bestId = null, bestDist = 0.08;
+          for (const [tid, tr] of tracks.entries()) {
+            if (matched.has(tid)) continue;
+            const d = Math.hypot(cx - tr.cx, cy - tr.cy);
+            if (d < bestDist) { bestDist = d; bestId = tid; }
+          }
+
+          let dwell = 0;
+          if (bestId !== null) {
+            matched.add(bestId);
+            const tr = tracks.get(bestId);
+            tr.cx = cx; tr.cy = cy; tr.missed = 0;
+            if (Math.hypot(cx - tr.ax, cy - tr.ay) < 0.025) tr.dwell += dt;
+            else { tr.ax = cx; tr.ay = cy; tr.dwell = Math.max(0, tr.dwell - dt * 2.0); }
+            dwell = tr.dwell;
+          } else {
+            const id = nextTrackId++;
+            tracks.set(id, { cx, cy, ax: cx, ay: cy, dwell: 0, missed: 0 });
+            matched.add(id);
+          }
+
+          if (dwell >= 2.5) stalledCount++;
+          splatTirePoint(
+            Math.floor(cx * (GRID_W - 1)),
+            Math.floor(tireY * (GRID_H - 1)),
+            dt * pcu * (1.0 + Math.min(dwell, 8.0) * 0.45)
+          );
+          activeVehicles.push({ ...b, dwell, pcu });
+        }
+
+        for (const [tid, tr] of tracks.entries()) {
+          if (!matched.has(tid) && ++tr.missed > 10) tracks.delete(tid);
+        }
+
+        const density = Math.min(1.0, totalPcu / 12.0);
+        const stalledRatio = activeVehicles.length ? (stalledCount / activeVehicles.length) : 0;
+        const gate = Math.min(1.0, totalPcu / 4.0);
+        const rawScore = (0.60 * density + 0.40 * stalledRatio * gate) * 100.0;
+        emaScore = 0.80 * emaScore + 0.20 * rawScore;
+
+        let level = "FREE FLOW", bg = "#16a34a";
+        if (emaScore >= 75) { level = "GRIDLOCK"; bg = "#dc2626"; }
+        else if (emaScore >= 50) { level = "HEAVY"; bg = "#ea580c"; }
+        else if (emaScore >= 25) { level = "MODERATE"; bg = "#ca8a04"; }
+
+        const fps = 1000 / Math.max(1, performance.now() - t0);
+        badge.style.background = bg;
+        badge.textContent = `${level} • ${emaScore.toFixed(0)}%`;
+        statsEl.innerHTML =
+          `Vehicles: ${activeVehicles.length} (Car:${counts.car} Bus/Trk:${counts.bus + counts.truck} Moto:${counts.motorcycle})<br/>` +
+          `PCU: ${totalPcu.toFixed(1)} | Stalled: ${stalledCount} | ${fps.toFixed(1)} FPS | ${engineLabel}`;
+
+        // Render Canvas Overlay
+        ctx.clearRect(0, 0, vw, vh);
+        if (viewMode === 0 || viewMode === 1) drawHeatmapLayer(ctx, vw, vh);
+
+        // Draw Road ROI Polygon if active
+        if (roiPoints.length > 0) {
+          ctx.save();
+          ctx.strokeStyle = "#38bdf8";
+          ctx.fillStyle = "rgba(56, 189, 248, 0.10)";
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          roiPoints.forEach((pt, idx) => {
+            if (idx === 0) ctx.moveTo(pt.x * vw, pt.y * vh);
+            else ctx.lineTo(pt.x * vw, pt.y * vh);
+          });
+          if (!drawingRoi && roiPoints.length >= 3) { ctx.closePath(); ctx.fill(); }
+          ctx.stroke();
+          roiPoints.forEach(pt => {
+            ctx.fillStyle = "#38bdf8";
+            ctx.beginPath(); ctx.arc(pt.x * vw, pt.y * vh, 5, 0, Math.PI * 2); ctx.fill();
+          });
+          ctx.restore();
+        }
+
+        if (viewMode === 0 || viewMode === 2) {
+          ctx.lineWidth = 2.5;
+          ctx.font = "bold 13px monospace";
+          for (const v of activeVehicles) {
+            const col = v.dwell >= 2.5 ? "#ef4444" : "#22c55e";
+            ctx.strokeStyle = col;
+            ctx.strokeRect(v.x, v.y, v.w, v.h);
+            // Draw tire contact dot used for heatmap
+            ctx.fillStyle = "#facc15";
+            ctx.beginPath(); ctx.arc(v.x + v.w * 0.5, v.y + v.h, 4, 0, Math.PI * 2); ctx.fill();
+            ctx.fillStyle = col;
+            const txt = `${v.label} ${(v.score * 100).toFixed(0)}%` + (v.dwell >= 1.5 ? ` ${v.dwell.toFixed(1)}s` : "");
+            ctx.fillText(txt, v.x + 2, Math.max(15, v.y - 5));
+          }
+        }
+
+        if (t0 - lastCsvLog > 5000) {
+          lastCsvLog = t0;
+          csvRows.push([
+            new Date().toISOString(), posSelect.value, `"${engineLabel}"`,
+            activeVehicles.length, counts.car, counts.motorcycle, counts.bus, counts.truck,
+            totalPcu.toFixed(2), stalledCount, emaScore.toFixed(1), level, fps.toFixed(1)
+          ]);
+        }
+
+        requestAnimationFrame(tick);
+      }
+      tick();
+    }
+
+    document.getElementById("btnView").onclick = (e) => {
+      viewMode = (viewMode + 1) % 3;
+      e.target.textContent = ["View: Both", "View: Heatmap", "View: Boxes"][viewMode];
+    };
+    document.getElementById("btnReset").onclick = () => heatGrid.fill(0);
+    document.getElementById("btnPng").onclick = () => {
+      const snap = document.createElement("canvas");
+      snap.width = overlay.width; snap.height = overlay.height;
+      const sctx = snap.getContext("2d");
+      sctx.drawImage(video, 0, 0, snap.width, snap.height);
+      drawHeatmapLayer(sctx, snap.width, snap.height);
+      sctx.fillStyle = "rgba(15,23,42,0.88)";
+      sctx.fillRect(0, 0, snap.width, 46);
+      sctx.fillStyle = "#fff";
+      sctx.font = "bold 17px monospace";
+      sctx.fillText(`[${posSelect.value}] ${badge.textContent} | ${engineLabel} | ${new Date().toLocaleString()}`, 14, 29);
+      const a = document.createElement("a");
+      a.download = `${posSelect.value}_heatmap_${Date.now()}.png`;
+      a.href = snap.toDataURL("image/png");
+      a.click();
+    };
+    document.getElementById("btnCsv").onclick = () => {
+      const csv = csvRows.map(r => r.join(",")).join("\n");
+      const a = document.createElement("a");
+      a.download = `${posSelect.value}_congestion.csv`;
+      a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+      a.click();
+    };
+    const curtain = document.getElementById("oledCurtain");
+    document.getElementById("btnDim").onclick = () => curtain.style.display = "flex";
+    curtain.onclick = () => curtain.style.display = "none";
+
+    start().catch(err => {
+      badge.style.background = "#dc2626";
+      badge.textContent = "SERVE OVER LOCALHOST OR HTTPS";
+      statsEl.textContent = err.message;
+    });
+  </script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a654ed582972102b',t:'MTc5NjQ5MzM4Mg=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a654ed582972102b',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
+</body>
+</html>
